@@ -1,0 +1,5 @@
+# Scripts Windows : conserver les fins de ligne CRLF dans le dépôt
+*.bat -text
+
+# Scripts Unix : fins de ligne LF
+*.sh text eol=lf

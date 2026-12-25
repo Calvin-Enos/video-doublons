@@ -1,0 +1,17 @@
+# Environnement Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Cache SQLite (WAL)
+*.db
+*.db-wal
+*.db-shm
+
+# Fichiers système
+.DS_Store
+Thumbs.db
+
+# Sorties générées par le script
+recap doublons/
