@@ -845,14 +845,14 @@ def test_vider_cache(tmp_path, capsys):
     assert contenu_cache() == (set(), set())
     c = N.Cache(); assert c.db is not None; c.fermer()   # base toujours utilisable ensuite
     assert N.entretenir_cache(vider=True, nettoyer=False)
-    assert "Cache vidé : 0 empreinte(s)" in capsys.readouterr().out
+    assert "Cache vidé : 0 empreinte" in capsys.readouterr().out
 
 
 def test_entretien_cache_affichage_en_francais(tmp_path, capsys):
     remplir_cache(tmp_path)
     assert N.entretenir_cache(vider=False, nettoyer=True)
     sortie = capsys.readouterr().out
-    assert "Cache nettoyé : 3 empreinte(s) vérifiée(s), 2 supprimée(s)" in sortie
+    assert "Cache nettoyé : 3 empreintes vérifiées, 2 supprimées" in sortie
     assert "libéré" in sortie and "Mo" in sortie
 
 
@@ -952,8 +952,8 @@ def test_menu_nettoyer_cache(clavier, tmp_path, capsys):
     N.menu()
     assert contenu_cache()[0] == {str(valide)}
     sortie = capsys.readouterr().out
-    assert "Cache nettoyé : 3 empreinte(s) vérifiée(s), 2 supprimée(s)" in sortie
-    assert "3 vidéo(s) mémorisée(s)" in sortie and "1 vidéo(s) mémorisée(s)" in sortie  # état avant / après
+    assert "Cache nettoyé : 3 empreintes vérifiées, 2 supprimées" in sortie
+    assert "3 vidéos mémorisées" in sortie and "1 vidéo mémorisée" in sortie  # état avant / après
 
 
 def test_menu_vider_cache_confirme(clavier, tmp_path, capsys):
@@ -961,7 +961,7 @@ def test_menu_vider_cache_confirme(clavier, tmp_path, capsys):
     clavier += ["4", "o", "q"]
     N.menu()
     assert contenu_cache() == (set(), set())
-    assert "Cache vidé : 3 empreinte(s)" in capsys.readouterr().out
+    assert "Cache vidé : 3 empreintes" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("reponse", ["n", "", "non", EOFError(), KeyboardInterrupt()])
