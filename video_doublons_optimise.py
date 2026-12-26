@@ -4,15 +4,6 @@
 video_doublons.py — Retrouver les vidéos en double d'après leur contenu
 =======================================================================
 
-USER STORY
-  En tant qu'utilisateur,
-  je lance le script et je colle le chemin d'un dossier dans le terminal,
-  je vois l'analyse avancer (animation), puis une fiche par groupe de doublons : ce qui
-  est gardé (★), ce qui serait rangé (✗) et la place gagnée, les plus gros gains d'abord.
-  Un Ctrl+clic sur un nom lance la vidéo, sur un dossier l'ouvre.
-  Une seule question : ranger les doublons dans un dossier à part, oui ou non.
-  Je peux enchaîner sur un autre dossier sans relancer le script.
-
 Déplacement des doublons
   • Rien n'est déplacé avant ta confirmation, et rien n'est jamais supprimé.
   • But : gagner de la place. La version la plus légère (★) reste à sa place, par exemple
