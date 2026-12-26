@@ -1,6 +1,6 @@
 # Doublons vidéo
 
-Outil Python en console pour retrouver les **vidéos en double d’après leur contenu** (son et image), garder la version la plus légère et ranger les autres dans un sous-dossier `_doublons`. Rien n’est déplacé sans confirmation, et **rien n’est jamais supprimé**.
+Outil Python en console pour retrouver les **vidéos en double d’après leur contenu** (son et image), garder la version la plus légère et ranger les doublons, les versions « peut-être coupée » et les extraits dans un sous-dossier `_doublons`. Rien n’est déplacé sans confirmation, et **rien n’est jamais supprimé**.
 
 La comparaison ignore le nom, la date et le format du fichier. Elle reconnaît notamment les copies renommées, réencodées, redimensionnées ou recadrées, ainsi que les versions avec intro, logo, sous-titres, bandes noires, piste muette ou autre bande-son.
 
@@ -12,7 +12,7 @@ La comparaison ignore le nom, la date et le format du fichier. Elle reconnaît n
 - **Mode SSD** (`--ssd`) : les gros fichiers (plus de 400 Mo) sont analysés en parallèle. Par défaut, ils sont lus un par un, ce qui convient mieux à un disque dur.
 - **Menu console interactif** : analyser un dossier, activer le mode SSD, nettoyer ou vider le cache, quitter. Un chemin collé ou glissé à l’invite est analysé directement.
 - **Options en ligne de commande** : `--ssd`, `--nettoyer-cache`, `--vider-cache`, `-h` / `--help`.
-- **Rangement prudent** : la version la plus légère (★) reste en place. Les extraits, les versions dont la durée diffère de plus de 5 %, et les paires « À vérifier » ne sont jamais déplacés automatiquement.
+- **Rangement prudent** : après confirmation, les doublons ordinaires, les versions « peut-être coupée » (plus courtes que ★ de plus de 5 %) et les extraits (moins de 80 % de la vidéo complète) vont dans `_doublons`. Restent en place : la version ★ et les vidéos complètes, les versions plus longues de plus de 5 %, celles avec un autre son (ou avec du son quand ★ est muette), les liens physiques, et les paires « À vérifier ».
 - **Scripts clé en main** : `setup.bat` / `run.bat` sous Windows, `setup.sh` / `run.sh` sous Linux et macOS.
 
 Sont reconnus : copies renommées, réencodées, redimensionnées ou changées de format ; ajouts (intro, fin, publicité, logo, sous-titres, bandes noires) ; copies sans son ou avec un autre son (VF/VO, musique remplacée).
@@ -111,9 +111,9 @@ Seules, les options de cache s’exécutent puis le script se termine. Avec un d
 - **Nettoyage** (`--nettoyer-cache` ou choix `3`) : oublie les empreintes des vidéos disparues ou modifiées, ainsi que les images repères orphelines, puis compacte la base. Les vidéos d’un disque débranché sont conservées.
 - **Vidage** (`--vider-cache` ou choix `4`) : efface toutes les empreintes. La prochaine analyse relira chaque vidéo. Le menu demande une confirmation.
 - **Récapitulatifs** : chaque analyse écrit un fichier « original = doublons » dans le dossier `recap doublons` à côté du script.
-- **Aucun fichier n’est supprimé.** Les doublons confirmés peuvent être déplacés vers `_doublons`, en conservant la même arborescence, et seulement après ta confirmation. Aucun écrasement.
+- **Aucun fichier n’est supprimé.** Après confirmation, les doublons ordinaires, les versions « peut-être coupée » et les extraits peuvent être déplacés vers `_doublons`, en conservant la même arborescence. Aucun écrasement.
 - **Annuler un rangement** : remets le contenu de `_doublons` dans le dossier analysé. Les sous-dossiers sont les mêmes.
-- La version ★ (la plus légère, sauf version muette ou coupée s’il existe mieux) n’est jamais déplacée.
+- Restent en place : la version ★ (la plus légère, sauf version muette ou coupée s’il existe mieux) et les vidéos complètes d’un extrait, les versions plus longues de plus de 5 %, celles avec un autre son (ou avec du son quand ★ est muette), les liens physiques, et les paires « À vérifier ».
 
 ## Tests
 
@@ -124,10 +124,12 @@ python3 -m venv .venv
 # Windows : .venv\Scripts\activate
 source .venv/bin/activate
 python -m pip install -r requirements.txt pytest
-python -m pytest test_video_doublons.py
+python -m pytest test_video_doublons.py test_rangement_extraits.py
 ```
 
-Les tests comparent `video_doublons_optimise.py` à l’implémentation de référence `script-optim/original.py`. Les cas marqués `integration` utilisent FFmpeg, ffprobe et la vidéothèque synthétique produite par `script-optim/make_videos.sh`.
+Les tests de `test_video_doublons.py` comparent `video_doublons_optimise.py` à l’implémentation de référence `script-optim/original.py`. Les cas marqués `integration` utilisent FFmpeg, ffprobe et la vidéothèque synthétique produite par `script-optim/make_videos.sh`.
+
+`test_rangement_extraits.py` vérifie le rangement dans `_doublons` : doublons ordinaires, versions « peut-être coupée », extraits (y compris une chaîne d’extraits), ainsi que les cas qui restent en place (autre son, « À vérifier », refus de confirmation).
 
 Banc d’essai (comparaison de performances, hors pytest) :
 
@@ -144,6 +146,7 @@ python bench_video_doublons.py
 ├── setup.bat / run.bat          # Installation et lancement Windows
 ├── setup.sh / run.sh            # Installation et lancement Linux / macOS
 ├── test_video_doublons.py       # Tests pytest
+├── test_rangement_extraits.py   # Tests du rangement (doublons, coupées, extraits)
 ├── bench_video_doublons.py      # Banc d’essai
 ├── README.md
 └── .gitignore

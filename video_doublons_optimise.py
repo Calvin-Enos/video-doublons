@@ -19,12 +19,17 @@ Déplacement des doublons
     le 240p plutôt que le 480p ou le 1080p ; les autres vont dans le sous-dossier « _doublons », en
     gardant la même arborescence. Aucun écrasement.
   • Une version muette ou coupée n'est ★ que s'il n'y a pas mieux.
-  • Restent aussi en place : les versions dont la durée diffère de ★ de plus de 5 % (scènes
-    en plus ou coupées), celles avec un autre son, ou avec du son quand ★ est muette.
+  • Vont aussi dans « _doublons » : les versions « peut-être coupée » (plus courtes que ★ de
+    plus de 5 %, entre 80 % et 95 % de sa durée) et les extraits (moins de 80 % de l'autre
+    vidéo : épisode d'une compilation, version coupée…). Seul l'extrait, la vidéo la plus
+    courte, est rangé ; la vidéo complète reste en place. Un extrait qui est lui-même la vidéo
+    complète d'un extrait encore plus court est rangé aussi (chaîne) : la plus longue reste.
+  • Restent en place : les versions plus longues que ★ de plus de 5 % (scènes en plus), celles
+    avec un autre son, celles avec du son quand ★ est muette, les liens physiques, et les
+    vidéos « À vérifier ».
   • Chaque analyse écrit un récapitulatif « original = doublons » avec les chemins
-    complets, dans le dossier « recap doublons » à côté du script.
-  • Les extraits (moins de 80 % de l'autre vidéo : épisode d'une compilation, version
-    coupée…) et les vidéos « À vérifier » ne sont jamais déplacés : ils sont dans le récapitulatif.
+    complets, dans le dossier « recap doublons » à côté du script. Les vidéos rangées y sont
+    notées doublon, « peut-être coupée » ou extrait, avec leur nouvel emplacement.
   • Pour revenir en arrière : remets le contenu de « _doublons » dans le dossier analysé,
     les sous-dossiers sont les mêmes.
 
@@ -118,7 +123,8 @@ PART_IMAGE_MIN = 0.70            # part des repères qui doivent correspondre
 # --- général ---
 SEUIL_EXTRAIT = 0.8              # sous 80 % de la durée de l'autre : extrait, épisode d'une compilation
                                  # ou version coupée, jamais un doublon
-PART_COUPE_MAX = 0.05            # plus de 5 % d'écart de durée avec ★ : scènes en plus ou coupées, gardée
+PART_COUPE_MAX = 0.05            # plus de 5 % d'écart de durée avec ★ : scènes en plus (gardée) ou
+                                 # « peut-être coupée » (plus courte : rangée dans « _doublons »)
 PANIER_MAX = 64                  # valeur présente partout (silence, noir…) : ignorée
 NB_DECALAGES = 4                 # décalages essayés (coupure ou pub au milieu)
 DOSSIER_DOUBLONS = "_doublons"   # jamais analysé
@@ -1357,6 +1363,122 @@ class Doublon:
     prudence: str = ""           # pourquoi on préfère le garder en place
     diff: str = ""               # différence avec ★, telle qu'affichée
     range_ici: Optional[Path] = None   # nouvel emplacement, une fois déplacé
+    extrait: bool = False        # extrait d'une autre vidéo (ref = la vidéo complète qui reste)
+    protege: str = ""            # pourquoi un extrait reste quand même en place
+    gardiens: List[Video] = field(default_factory=list)   # extrait : vidéos complètes dont il vient
+
+
+def est_a_ranger(d: Doublon) -> bool:
+    """Doublon ordinaire, version « peut-être coupée » ou extrait : à ranger dans « _doublons »."""
+    if d.extrait:
+        return not d.protege
+    return not d.prudence or d.prudence == "peut-être coupée"
+
+
+def categorie(d: Doublon) -> str:
+    if d.extrait:
+        return "extrait"
+    return "coupée" if d.prudence == "peut-être coupée" else "doublon"
+
+
+def trouver_extraits(videos: List[Video], relations: List[Relation], doublons: List[Doublon],
+                     groupes: List[List[int]]) -> List[Doublon]:
+    """Extraits (genre « extrait ») : la vidéo la plus courte de chaque paire, une seule fois même si
+    elle est l'extrait de plusieurs vidéos. La vidéo complète (la plus longue) n'est jamais rangée
+    pour cette raison : seulement si elle est elle-même un doublon, une version « peut-être coupée »
+    ou l'extrait d'une vidéo encore plus longue (chaîne).
+    Un extrait déjà présent parmi les doublons est simplement marqué (extrait=True).
+    Reste en place un extrait qui est ★ d'un groupe dont une copie reste, un extrait lié
+    physiquement à une autre vidéo, ou un extrait dont aucune vidéo complète ne resterait."""
+    sources: Dict[Path, List[Video]] = {}
+    for r in relations:
+        if r.genre != "extrait":
+            continue
+        a, b = videos[r.a], videos[r.b]
+        court, long = (a, b) if a.duree <= b.duree else (b, a)
+        liste = sources.setdefault(court.chemin, [])
+        if all(v.chemin != long.chemin for v in liste):
+            liste.append(long)
+    if not sources:
+        return []
+    par_chemin = {v.chemin: v for v in videos}
+    par_video = {d.video.chemin: d for d in doublons}
+    copies_gardees = {d.ref.chemin for d in doublons if not est_a_ranger(d)}
+    liens = set()
+    for g in groupes:  # liens physiques : même fichier sur le disque, déplacer ne libère rien
+        for n in g:
+            for m in g:
+                if n != m:
+                    try:
+                        if os.path.samefile(videos[n].chemin, videos[m].chemin):
+                            liens.update((videos[n].chemin, videos[m].chemin))
+                    except OSError:
+                        pass
+    for d in doublons:
+        if d.prudence.startswith("même fichier"):
+            liens.update((d.video.chemin, d.ref.chemin))
+
+    def protege_extrait(chemin: Path) -> bool:
+        return chemin in copies_gardees or chemin in liens
+
+    def reste_ici(chemin: Path) -> bool:
+        """Cette vidéo elle-même restera-t-elle en place ?"""
+        if chemin in sources:
+            return protege_extrait(chemin)
+        d = par_video.get(chemin)
+        return d is None or not est_a_ranger(d)
+
+    def representant(chemin: Path, vus: frozenset = frozenset()) -> Optional[Video]:
+        """Une vidéo qui restera en place et qui contient celle-ci : elle-même, la ★ de son groupe,
+        ou la vidéo complète dont elle est l'extrait (chaîne)."""
+        if chemin in vus:
+            return None
+        vus = vus | {chemin}
+        if reste_ici(chemin):
+            return par_chemin[chemin]
+        if chemin in sources:
+            for s in sources[chemin]:
+                trouve = representant(s.chemin, vus)
+                if trouve:
+                    return trouve
+        d = par_video.get(chemin)
+        if d is not None:
+            return representant(d.ref.chemin, vus)
+        return None
+
+    resultat = []
+    for chemin in sorted(sources, key=lambda c: (par_chemin[c].duree, str(c))):
+        v = par_chemin[chemin]
+        gardiens = sources[chemin]
+        ref = None
+        for s in gardiens:  # d'abord une vidéo complète qui reste elle-même en place
+            if reste_ici(s.chemin) and s.chemin not in sources:
+                ref = s
+                break
+        if ref is None:
+            for s in gardiens:
+                ref = representant(s.chemin)
+                if ref:
+                    break
+        protege = ""
+        if chemin in copies_gardees:
+            protege = "★ d'un groupe dont une copie reste en place"
+        elif chemin in liens:
+            protege = "même fichier sur le disque (lien physique)"
+        elif ref is None:
+            protege = "aucune vidéo complète ne resterait en place"
+        existant = par_video.get(chemin)
+        if existant is not None:
+            # déjà dans un groupe de doublons : une seule entrée, marquée comme extrait
+            if not protege:
+                existant.extrait = True
+                existant.gardiens = gardiens
+                if ref is not None and not est_a_ranger(existant):
+                    existant.ref = ref
+            continue
+        resultat.append(Doublon(v, ref or gardiens[0], "", "extrait", extrait=True, protege=protege,
+                                gardiens=gardiens))
+    return resultat
 
 
 def _copier_puis_effacer(src: Path, dst: Path):
@@ -1424,7 +1546,11 @@ def ecrire_recap(doublons: List[Doublon], paires: List[Tuple[str, Video, Video]]
                  fichier: Path) -> bool:
     """Récapitulatif lisible : chaque original (★) suivi de ses doublons, avec les chemins complets."""
     groupes: Dict[Path, List[Doublon]] = defaultdict(list)
+    etoiles_extraites = {d.ref.chemin for d in doublons if not d.extrait}
     for d in doublons:
+        # un extrait qui est ★ de son propre groupe y figure déjà en tête : pas de seconde ligne
+        if d.extrait and d.video.chemin in etoiles_extraites:
+            continue
         groupes[d.ref.chemin].append(d)
 
     def decrire(v: Video, *suite: str) -> str:
@@ -1436,20 +1562,44 @@ def ecrire_recap(doublons: List[Doublon], paires: List[Tuple[str, Video, Video]]
 
     lignes = [f"DOUBLONS VIDÉO — {dossier}",
               f"État au {time.strftime('%Y-%m-%d %H:%M')} : {len(groupes)} original(aux), {len(doublons)} doublon(s)",
-              "ORIGINAL = la version à garder (★) : la plus légère, sauf si elle est muette ou coupée.", ""]
+              "ORIGINAL = la version à garder (★) : la plus légère, sauf si elle est muette ou coupée.",
+              "RANGÉ = déplacé dans « _doublons » après confirmation : doublon, version « peut-être coupée »",
+              "        ou extrait (la vidéo complète d'un extrait reste en place).", ""]
+    deplaces = {d.video.chemin: d for d in doublons if d.range_ici}
     for k, (ref, copies) in enumerate(groupes.items(), 1):
-        lignes += ["─" * 100, f"GROUPE {k}", "", f"ORIGINAL   {ref}",
-                   f"           {decrire(copies[0].ref, absent(ref))}", ""]
+        lignes += ["─" * 100, f"GROUPE {k}", ""]
+        if ref in deplaces:  # la ★ de ce groupe était elle-même un extrait : rangée aussi
+            e = deplaces[ref]
+            lignes += [f"EXTRAIT    {ref}", f"  extrait rangé ici : {e.range_ici}",
+                       f"           {decrire(e.video, '★ de ce groupe, extrait d' + chr(39) + 'une autre vidéo')}", ""]
+        else:
+            lignes += [f"ORIGINAL   {ref}", f"           {decrire(copies[0].ref, absent(ref))}", ""]
         for d in copies:
             ici = d.range_ici or d.video.chemin
-            lignes.append(f"= DOUBLON  {d.video.chemin}")
+            etiquette = {"extrait": "= EXTRAIT ", "coupée": "= COUPÉE  "}.get(categorie(d), "= DOUBLON ")
+            lignes.append(f"{etiquette} {d.video.chemin}")
             if d.range_ici:
-                lignes.append(f"  rangé ici : {ici}")
-            garde = f"gardé en place : {d.prudence}" if d.prudence and not d.range_ici else ""
+                quoi = {"extrait": "extrait rangé ici", "coupée": "peut-être coupée, rangée ici"}.get(
+                    categorie(d), "rangé ici")
+                lignes.append(f"  {quoi} : {ici}")
+            if d.extrait:
+                garde = f"extrait gardé en place : {d.protege}" if d.protege else (
+                    "" if d.range_ici else "extrait à ranger dans « _doublons »")
+            elif est_a_ranger(d):
+                garde = "" if d.range_ici or d.prudence != "peut-être coupée" else \
+                    "peut-être coupée, à ranger dans « _doublons »"
+            else:
+                garde = f"gardé en place : {d.prudence}"
             lignes += [f"           {decrire(d.video, d.diff, garde, absent(ici))}", ""]
     if paires:
-        lignes += ["─" * 100, "LAISSÉS EN PLACE : extraits et ressemblances à vérifier, jamais déplacés", ""]
+        lignes += ["─" * 100, "EXTRAITS ET RESSEMBLANCES À VÉRIFIER", ""]
+        etat = {d.video.chemin: d for d in doublons if d.extrait}
         for texte, a, b in paires:
+            if texte.startswith("Extrait"):
+                court = a if a.duree <= b.duree else b
+                e = etat.get(court.chemin)
+                if e is not None and e.range_ici:
+                    texte = texte.replace("extrait à ranger dans « _doublons »", "extrait rangé dans « _doublons »")
             lignes += [texte] + [f"    {formater_duree(v.duree)}  {v.chemin}" for v in (a, b)] + [""]
     try:
         fichier.parent.mkdir(parents=True, exist_ok=True)
@@ -1474,7 +1624,10 @@ def deplacer(choisis: List[Doublon], dossier: Path, destination: Path) -> Tuple[
                 st = src.stat()
                 if (st.st_size, st.st_mtime_ns) != (d.video.taille, d.video.mtime):
                     raise OSError(errno.EBUSY, "modifié depuis l'analyse")
-                if not d.ref.chemin.is_file():
+                if d.extrait:
+                    if not any(g.chemin.is_file() for g in (d.gardiens or [d.ref])):
+                        raise OSError(errno.ENOENT, "la vidéo complète a disparu, l'extrait reste en place")
+                elif not d.ref.chemin.is_file():
                     raise OSError(errno.ENOENT, "la version ★ a disparu, il reste en place")
                 dst = destination_libre(src, dossier, destination, prises)
                 deplacer_fichier(src, dst)
@@ -1492,13 +1645,21 @@ def proposer_deplacement(doublons: List[Doublon], dossier: Path):
     if not doublons:
         return
     destination = dossier / DOSSIER_DOUBLONS
-    choisis = [d for d in doublons if not d.prudence]
+    choisis = [d for d in doublons if est_a_ranger(d)]
     if not choisis:
         print(sty("\n  ✓ Rien à ranger.", "ok"))
         return
+    # les extraits les plus courts d'abord, et toute vidéo avant celles qui servent de référence
+    references = {d.ref.chemin for d in choisis} | {g.chemin for d in choisis for g in d.gardiens}
+    choisis.sort(key=lambda d: (d.video.chemin in references, d.video.duree))
     poids = formater_taille(sum(d.video.taille for d in choisis))
+    nb = {c: sum(categorie(d) == c for d in choisis) for c in ("doublon", "coupée", "extrait")}
+    detail = ", ".join(t for t in (
+        f"{nb['doublon']} doublon(s)" if nb["doublon"] else "",
+        f"{nb['coupée']} peut-être coupée(s)" if nb["coupée"] else "",
+        f"{nb['extrait']} extrait(s)" if nb["extrait"] else "") if t)
     if not confirmer_oui(f"Ranger {sty(f'{len(choisis)} vidéo(s)', 'gras')} ({poids}) dans "
-                         f"{sty(destination.name, 'info')} ?"):
+                         f"{sty(destination.name, 'info')} ? ({detail})"):
         print(sty("  Aucune vidéo n'a été déplacée.", "dim"))
         return
     print()
@@ -1572,18 +1733,25 @@ def comparer_a_ref(ref: Video, v: Video) -> Doublon:
 
 
 def gain(copies: List[Doublon]) -> int:
-    return sum(d.video.taille for d in copies if not d.prudence)
+    return sum(d.video.taille for d in copies if est_a_ranger(d))
 
 
-def afficher_groupe(numero: int, copies: List[Doublon], dossier: Path):
+def afficher_groupe(numero: int, copies: List[Doublon], dossier: Path, extraits_ranges: frozenset = frozenset()):
     """Une fiche par groupe, une ligne par vidéo : sort, image, durée, taille, nom, dossier, remarque."""
     ref = copies[0].ref
     titre = f"gain {formater_taille(gain(copies))}" if gain(copies) else "rien à ranger"
     print(f"\n  {sty(f'GROUPE {numero}', 'titre')}  {sty(titre, 'ok' if gain(copies) else 'dim')}")
-    lignes = [("★ garder", "ok", ref, "")]
+    if ref.chemin in extraits_ranges:
+        lignes = [("✗ ranger", "err", ref, "extrait d'une autre vidéo")]
+    else:
+        lignes = [("★ garder", "ok", ref, "")]
     for d in copies:
-        if d.prudence:
+        if not est_a_ranger(d):
             lignes.append(("• laisser", "warn", d.video, d.prudence))
+        elif d.extrait:
+            lignes.append(("✗ ranger", "err", d.video, "extrait d'une autre vidéo"))
+        elif d.prudence == "peut-être coupée":
+            lignes.append(("✗ ranger", "err", d.video, f"peut-être coupée ({d.diff})"))
         else:
             lignes.append(("✗ ranger", "err", d.video, "" if d.diff == "même durée" else d.diff))
     # le nom et le dossier se partagent la place qui reste dans la fenêtre
@@ -1620,25 +1788,70 @@ def afficher_resultats(videos: List[Video], relations: List[Relation], dossier: 
     groupes = grouper(videos, relations)
     fiches = [[comparer_a_ref(videos[g[0]], videos[n]) for n in g[1:]] for g in groupes]
     fiches.sort(key=gain, reverse=True)
-    for k, copies in enumerate(fiches, 1):
-        afficher_groupe(k, copies, dossier)
     extraits = simplifier([r for r in relations if r.genre == "extrait"], groupes)
     douteux = simplifier([r for r in relations if r.genre == "verifier"], groupes)
-    paires = [(f"Extrait : {videos[r.a].duree / videos[r.b].duree:.0%} de la seconde vidéo", videos[r.a], videos[r.b])
-              for r in extraits] + [(f"À vérifier : {r.note}", videos[r.a], videos[r.b]) for r in douteux]
     doublons = [d for copies in fiches for d in copies]
+    trouves = trouver_extraits(videos, relations, doublons, groupes)
+    par_extrait = {e.video.chemin: e for e in trouves}
+    par_extrait.update({d.video.chemin: d for d in doublons if d.extrait})
+
+    def sort_extrait(court: Video) -> str:
+        e = par_extrait.get(court.chemin)
+        if e is None:
+            return "extrait"
+        if e.protege:
+            return f"extrait gardé en place : {e.protege}"
+        return "extrait rangé ici" if e.range_ici else "extrait à ranger dans « _doublons »"
+
+    paires = [(f"Extrait : {videos[r.a].duree / videos[r.b].duree:.0%} de la seconde vidéo — "
+               f"{sort_extrait(videos[r.a] if videos[r.a].duree <= videos[r.b].duree else videos[r.b])}",
+               videos[r.a], videos[r.b]) for r in extraits] + \
+             [(f"À vérifier : {r.note}", videos[r.a], videos[r.b]) for r in douteux]
+    doublons = doublons + trouves
+    ranges_extraits = frozenset(d.video.chemin for d in doublons if d.extrait and not d.protege)
+    for k, copies in enumerate(fiches, 1):
+        afficher_groupe(k, copies, dossier, ranges_extraits)
     if not doublons and not paires:
         print(sty("\n  ✓ Aucun doublon trouvé.", "ok"))
         return [], []
-    a_ranger = sum(not d.prudence for d in doublons)
-    lignes = [("✗ À ranger", a_ranger, formater_taille(gain(doublons)), "gras"),
-              ("• Laissées : durée ou son différent", len(doublons) - a_ranger, "", "warn"),
-              ("• Laissés : extraits d'une autre vidéo", len(extraits), "", "dim"),
+    montres = [d for d in doublons if d.extrait and all(d is not c for copies in fiches for c in copies)
+               and all(d.video.chemin != copies[0].ref.chemin for copies in fiches)]
+    if montres:
+        afficher_extraits(montres, dossier)
+    ordinaires = [d for d in doublons if not d.extrait]
+    a_ranger = [d for d in doublons if est_a_ranger(d)]
+    nb_doublons = sum(categorie(d) == "doublon" for d in a_ranger)
+    nb_coupees = sum(categorie(d) == "coupée" for d in a_ranger)
+    nb_extraits = sum(categorie(d) == "extrait" for d in a_ranger)
+    laisses = [d for d in ordinaires if not est_a_ranger(d)]
+    extraits_gardes = [d for d in doublons if d.extrait and d.protege]
+    lignes = [("✗ À ranger au total", len(a_ranger), formater_taille(gain(a_ranger)), "gras"),
+              ("    dont doublons", nb_doublons, formater_taille(gain([d for d in a_ranger if categorie(d) == "doublon"])), ""),
+              ("    dont peut-être coupées", nb_coupees, formater_taille(gain([d for d in a_ranger if categorie(d) == "coupée"])), ""),
+              ("    dont extraits", nb_extraits, formater_taille(gain([d for d in a_ranger if categorie(d) == "extrait"])), ""),
+              ("• Laissées : plus longues, autre son, lien…", len(laisses), "", "warn"),
+              ("• Laissés : extraits gardés en place", len(extraits_gardes), "", "warn"),
               ("• Laissées : ressemblance à vérifier", len(douteux), "", "dim")]
     lignes = [l for l in lignes if l[1] or l[0].startswith("✗")]
     print(sty(f"\n  BILAN — {len(videos)} vidéo(s), {len(fiches)} groupe(s) de doublons\n", "titre"))
     tableau(["", "Vidéos", "Place"], [list(l[:3]) for l in lignes], ["<", ">", ">"], [l[3] for l in lignes])
     return doublons, paires
+
+
+def afficher_extraits(extraits: List[Doublon], dossier: Path):
+    """Les extraits trouvés, avec leur sort : rangés dans « _doublons » ou gardés en place."""
+    print(f"\n  {sty('EXTRAITS', 'titre')}  {sty('la vidéo complète reste en place', 'dim')}")
+    for e in extraits:
+        complet = e.ref
+        part = f"{e.video.duree / complet.duree:.0%}" if complet.duree else "?"
+        if e.protege:
+            sort, style, remarque = "• laisser", "warn", e.protege
+        else:
+            sort, style, remarque = "✗ ranger", "err", f"extrait ({part} de {couper_milieu(complet.chemin.name, 40)})"
+        nom = couper_milieu(e.video.chemin.name, 48)
+        print(f"  {sty('│', 'dim')} {sty(ajuster(sort, 9), style)}  {min(e.video.largeur, e.video.hauteur):>4}p  "
+              f"{formater_duree(e.video.duree)}  {formater_taille(e.video.taille):>8}  "
+              f"{lien(sty(nom, 'lien'), e.video.chemin)}  {sty(remarque, style)}")
 
 
 # ════════════════════════════════════════════════════════════════════
