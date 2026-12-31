@@ -4,15 +4,18 @@ Outil Python en console pour retrouver les **vidéos en double d’après leur c
 
 La comparaison ignore le nom, la date et le format du fichier. Elle reconnaît notamment les copies renommées, réencodées, redimensionnées ou recadrées, ainsi que les versions avec intro, logo, sous-titres, bandes noires, piste muette ou autre bande-son.
 
+**Unicité et idempotence.** Deux fichiers sont le même contenu s’ils ont la même empreinte sonore (Chromaprint) et les mêmes images clés, ou, pour une copie exacte, la même taille et les mêmes octets. Relancer une analyse ne relit pas une vidéo inchangée : le cache SQLite retrouve l’empreinte par chemin, ou par taille + date si le fichier a seulement été renommé ou déplacé. Le dossier `_doublons` n’est jamais réanalysé.
+
 ## Fonctionnalités
 
 - **Copies exactes** : deux fichiers de même taille et de mêmes octets sont identifiés comme doublons certains, même si l’image est trop uniforme pour une comparaison visuelle.
 - **Réencodages, recadrages et correspondances audio/visuelles** : FFmpeg extrait les images clés, Chromaprint calcule l’empreinte sonore, et NumPy accélère les comparaisons (dHash, votes, corrélation).
 - **Cache SQLite en mode WAL** : les empreintes sont mémorisées dans `empreintes.db`. Une vidéo déjà analysée n’est relue que si sa taille ou sa date a changé. Une vidéo simplement renommée ou déplacée est reconnue.
 - **Mode SSD** (`--ssd`) : les gros fichiers (plus de 400 Mo) sont analysés en parallèle. Par défaut, ils sont lus un par un, ce qui convient mieux à un disque dur.
-- **Menu console interactif** : analyser un dossier, activer le mode SSD, nettoyer ou vider le cache, quitter. Un chemin collé ou glissé à l’invite est analysé directement.
-- **Affichage console affiné** : groupes avec `✓ garder`, `× ranger` et `• laisser`, colonnes alignées, alerte jaune si une meilleure qualité est rangée, extraits triés du plus gros au plus petit (10 à l’écran, `--tout` pour tout afficher). L’affichage s’adapte à la largeur du terminal.
-- **Options en ligne de commande** : `--ssd`, `--tout`, `--nettoyer-cache`, `--vider-cache`, `-h` / `--help`.
+- **Comparer deux dossiers** (`--comparer A B`) : A est la référence, B le dossier contrôlé. Le rapport liste les vidéos de B déjà présentes dans A (avec la catégorie : copie exacte, doublon, peut-être coupée, extrait), celles uniquement dans A, uniquement dans B, et, avec `--internes`, les doublons internes à chaque dossier.
+- **Menu console interactif** : analyser un dossier, comparer deux dossiers, activer le mode SSD, nettoyer ou vider le cache, quitter. Un chemin collé ou glissé à l’invite est analysé directement.
+- **Affichage console affiné** : groupes avec `✓ garder`, `× ranger` et `• laisser`, tableaux encadrés, colonnes alignées, alerte jaune si une meilleure qualité est rangée, extraits triés du plus gros au plus petit (10 à l’écran, `--tout` pour tout afficher). L’affichage s’adapte à la largeur du terminal. Légende des couleurs dans le menu et le bilan.
+- **Options en ligne de commande** : `--ssd`, `--tout`, `--comparer`, `--internes`, `--no-color`, `--nettoyer-cache`, `--vider-cache`, `-h` / `--help`.
 - **Rangement prudent** : après confirmation, les doublons ordinaires, les versions « peut-être coupée » (plus courtes que ★ de plus de 5 %) et les extraits (moins de 80 % de la vidéo complète) vont dans `_doublons`. Restent en place : la version ★ et les vidéos complètes, les versions plus longues de plus de 5 %, celles avec un autre son (ou avec du son quand ★ est muette), les liens physiques, et les paires « À vérifier ».
 - **Scripts clé en main** : `setup.bat` / `run.bat` sous Windows, `setup.sh` / `run.sh` sous Linux et macOS.
 
@@ -66,6 +69,9 @@ run.bat
 run.bat "D:\Vidéos"
 run.bat --ssd "D:\Vidéos"
 run.bat --tout "D:\Vidéos"
+run.bat --comparer "D:\Archive" "E:\Nouveau"
+run.bat --comparer "D:\Archive" "E:\Nouveau" --internes
+run.bat --no-color "D:\Vidéos"
 run.bat --nettoyer-cache
 run.bat --vider-cache
 run.bat --help
@@ -75,6 +81,9 @@ run.bat --help
 ./run.sh "/chemin/des/vidéos"
 ./run.sh --ssd "/chemin/des/vidéos"
 ./run.sh --tout "/chemin/des/vidéos"
+./run.sh --comparer "/chemin/archive" "/chemin/nouveau"
+./run.sh --comparer "/chemin/archive" "/chemin/nouveau" --internes
+./run.sh --no-color "/chemin/des/vidéos"
 ./run.sh --nettoyer-cache
 ./run.sh --vider-cache --ssd "/chemin/des/vidéos"
 ./run.sh --help
@@ -86,6 +95,8 @@ Appel direct du script Python (l’environnement `.venv` doit déjà contenir Nu
 .venv/bin/python video_doublons_optimise.py --help
 .venv/bin/python video_doublons_optimise.py --ssd "/chemin/des/vidéos"
 .venv/bin/python video_doublons_optimise.py --tout "/chemin/des/vidéos"
+.venv/bin/python video_doublons_optimise.py --comparer "/chemin/archive" "/chemin/nouveau"
+.venv/bin/python video_doublons_optimise.py --no-color "/chemin/des/vidéos"
 ```
 
 Sous Windows, l’interpréteur de l’environnement est `.venv\Scripts\python.exe`.
@@ -94,6 +105,9 @@ Sous Windows, l’interpréteur de l’environnement est `.venv\Scripts\python.e
 |---|---|
 | `--ssd` | Vidéos sur SSD : les gros fichiers (> 400 Mo) sont analysés en parallèle |
 | `--tout` | Affiche tous les extraits (par défaut, seuls les 10 plus gros sont affichés ; le récapitulatif `.txt` les liste tous) |
+| `--comparer A B` | Compare B à la référence A. Simulation par défaut. En cas de rangement, seuls les doublons de B vont dans `B/_doublons` ; A n’est jamais modifié, sans écrasement |
+| `--internes` | Avec `--comparer` : cherche aussi les doublons internes à A et à B. Les fichiers de A restent en place |
+| `--no-color` | Désactive les couleurs. La variable d’environnement `NO_COLOR` est aussi respectée |
 | `--nettoyer-cache` | Oublie les vidéos disparues ou modifiées, puis compacte le cache |
 | `--vider-cache` | Efface toutes les empreintes mémorisées (tout sera relu) |
 | `-h`, `--help` | Affiche l’aide complète |
@@ -108,15 +122,28 @@ Seules, les options de cache s’exécutent puis le script se termine. Avec un d
 | `2` | Activer / désactiver le mode SSD |
 | `3` | Nettoyer le cache (vidéos disparues ou modifiées) |
 | `4` | Vider le cache (confirmation demandée) |
+| `5` | Comparer deux dossiers (A référence, B comparé) |
 | `q` | Quitter |
 
 ## Affichage
 
 - **Groupes** : `✓ garder`, `× ranger`, `• laisser`, colonnes alignées. Si une vidéo rangée a une meilleure définition que celle gardée, le titre du groupe le signale en jaune : `! meilleure qualité rangée (720p → 138p)`. L’étiquette `peut-être coupée` est aussi en jaune.
 - **Extraits** : triés du plus gros au plus petit, 10 au plus à l’écran (`--tout` pour tout afficher). Les extraits laissés en place sont marqués `• laisser` avec la raison.
-- **Largeur** : l’affichage s’adapte au terminal (étroit, standard, large) ; les sous-titres passent à la ligne au lieu d’être coupés.
-- **Confirmation** : `Déplacer 26 vidéos (845 Mo) dans _doublons ? [o/N] :` — Entrée seule = non.
+- **Largeur** : l’affichage s’adapte au terminal (60, 80, 120 colonnes) ; les tableaux tronquent les noms trop longs et les sous-titres passent à la ligne.
+- **Confirmation** : `Déplacer 26 vidéos (845 Mo) dans _doublons ? [o/N] :` — Entrée seule = non. Tant que tu n’as pas confirmé, le mode reste une simulation.
 - La barre de progression du déplacement disparaît une fois terminée ; le résumé final rappelle le mode et le cache.
+
+### Légende des couleurs
+
+| Couleur | Sens |
+|---|---|
+| Vert | Unique, OK, original conservé, succès |
+| Jaune | Avertissement, simulation, correspondance probable (`peut-être coupée`) |
+| Orange | Doublon trouvé, candidat à déplacer |
+| Rouge | Erreur, copie exacte à traiter |
+| Bleu | Titres, informations, statistiques, en-têtes de tableaux |
+
+Les couleurs ANSI sont activées sous Windows. `--no-color` ou `NO_COLOR` les coupe.
 
 ## Cache et sécurité
 
@@ -137,14 +164,16 @@ python3 -m venv .venv
 # Windows : .venv\Scripts\activate
 source .venv/bin/activate
 python -m pip install -r requirements.txt pytest
-python -m pytest test_video_doublons.py test_rangement_extraits.py test_ui_video_doublons.py
+python -m pytest test_video_doublons.py test_rangement_extraits.py test_ui_video_doublons.py test_comparer_repertoires.py
 ```
 
 Les tests de `test_video_doublons.py` comparent `video_doublons_optimise.py` à l’implémentation de référence `script-optim/original.py`. Les cas marqués `integration` utilisent FFmpeg, ffprobe et la vidéothèque synthétique produite par `script-optim/make_videos.sh`.
 
 `test_rangement_extraits.py` vérifie le rangement dans `_doublons` : doublons ordinaires, versions « peut-être coupée », extraits (y compris une chaîne d’extraits), ainsi que les cas qui restent en place (autre son, « À vérifier », refus de confirmation).
 
-`test_ui_video_doublons.py` vérifie l’affichage console affiné : pluriels, alerte de meilleure qualité rangée, extraits limités à 10 (ou tous avec `--tout`), largeur responsive, confirmation `[o/N]`, et barre de déplacement passagère.
+`test_ui_video_doublons.py` vérifie l’affichage console affiné : pluriels, alerte de meilleure qualité rangée, extraits limités à 10 (ou tous avec `--tout`), largeur responsive, confirmation `[o/N]`, barre de déplacement passagère, palette de couleurs, `--no-color` et tableaux sans débordement à 60/80/120 colonnes.
+
+`test_comparer_repertoires.py` vérifie le mode deux dossiers : options `--comparer` / `--internes` / `--no-color`, classement (déjà dans A, uniques), simulation, rangement des seuls fichiers de B sans toucher A, et absence d’écrasement.
 
 Banc d’essai (comparaison de performances, hors pytest) :
 
@@ -163,6 +192,7 @@ python bench_video_doublons.py
 ├── test_video_doublons.py       # Tests pytest
 ├── test_rangement_extraits.py   # Tests du rangement (doublons, coupées, extraits)
 ├── test_ui_video_doublons.py    # Tests de l’affichage console
+├── test_comparer_repertoires.py # Tests de la comparaison de deux dossiers
 ├── bench_video_doublons.py      # Banc d’essai
 ├── README.md
 └── .gitignore

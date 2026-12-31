@@ -189,9 +189,56 @@ def test_pas_de_s_ni_d_emoji(monkeypatch, capsys):
     assert "✓ garder" in sortie and "× ranger" in sortie
 
 
-def test_couleurs_reservees_aux_liens():
-    assert "36" not in N.COULEURS["titre"] and N.COULEURS["info"] == ""
+def test_palette_semantique():
+    assert "32" in N.COULEURS["ok"]
+    assert "33" in N.COULEURS["warn"]
+    assert "31" in N.COULEURS["err"]
+    assert "34" in N.COULEURS["titre"] and "34" in N.COULEURS["info"]
     assert "94" in N.COULEURS["lien"]
+    N._niveau_couleur = 3
+    N._appliquer_palette()
+    assert "38;2;255;140;0" in N.COULEURS["ranger"]
+    N._niveau_couleur = 2
+    N._appliquer_palette()
+    assert "38;5;208" in N.COULEURS["ranger"]
+    N._niveau_couleur = 1
+    N._appliquer_palette()
+    assert N.COULEURS["ranger"] == "\033[33m"
+
+
+def test_no_color_et_variable_no_color(monkeypatch):
+    monkeypatch.setattr(N.sys.stdout, "isatty", lambda: True)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    N.init_console(True)
+    assert N._couleurs_actives
+    assert "\033[" in N.sty("ok", "ok")
+    N.init_console(False)
+    assert not N._couleurs_actives
+    assert N.sty("ok", "ok") == "ok"
+    monkeypatch.setenv("NO_COLOR", "1")
+    N.init_console(True)
+    assert not N._couleurs_actives
+    assert N.sty("titre", "titre") == "titre"
+    N.init_console(False)
+
+
+@pytest.mark.parametrize("colonnes", [60, 80, 120])
+def test_tableaux_sans_debordement(monkeypatch, capsys, colonnes):
+    largeur_terminal(monkeypatch, colonnes)
+    N.tableau(["Sort", "Catégorie", "Vidéo B très longue", "Référence A", "Taille"],
+              [["× ranger", "copie exacte", "nom_tres_long_de_fichier_video.mp4",
+                "original_archive_avec_un_nom_long.mp4", "120 Mo"],
+               ["✓ garder", "unique", "court.mp4", "—", "8 Mo"]],
+              ["<", "<", "<", "<", ">"], ["exact", "ok"])
+    N.tableau_leger(["", "Vidéos", "Place"],
+                    [["Déjà dans A (B)", "12", "845 Mo"],
+                     ["Uniquement dans A", "3", "40 Mo"]],
+                    ["<", ">", ">"], ["ranger", "ok"])
+    sortie = ANSI.sub("", capsys.readouterr().out)
+    assert all(N.largeur_visible(l) <= colonnes for l in sortie.splitlines()), [
+        l for l in sortie.splitlines() if N.largeur_visible(l) > colonnes]
+    assert "┌" in sortie and "│" in sortie
+    assert "…" in sortie or colonnes >= 120
 
 
 def test_confirmation_courte_et_defaut_non(monkeypatch, capsys):

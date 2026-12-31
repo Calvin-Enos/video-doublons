@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Lance DOUBLONS VIDÉO (Linux / macOS). Au premier lancement, setup.sh est exécuté automatiquement.
-#   ./run.sh    ./run.sh "/chemin/vidéos"    ./run.sh --ssd "/chemin"    ./run.sh --nettoyer-cache    ./run.sh --help
+#   ./run.sh    ./run.sh "/chemin/vidéos"    ./run.sh --ssd "/chemin"    ./run.sh --comparer A B
+#   ./run.sh --no-color "/chemin"    ./run.sh --nettoyer-cache    ./run.sh --help
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

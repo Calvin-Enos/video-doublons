@@ -46,6 +46,9 @@ Utilisation
   python video_doublons.py --tout "D:\\Vidéos"     affiche tous les extraits (sinon les 10 plus gros)
   python video_doublons.py --nettoyer-cache        oublie les vidéos disparues ou modifiées
   python video_doublons.py --vider-cache           efface toutes les empreintes mémorisées
+  python video_doublons.py --comparer A B          compare le dossier B à la référence A
+  python video_doublons.py --comparer A B --internes   + doublons internes à chaque dossier
+  python video_doublons.py --no-color              désactive les couleurs
   python video_doublons.py --help                  aide
 
 Aucune option n'est nécessaire : sans rien, un menu simple propose les mêmes réglages.
@@ -131,27 +134,86 @@ CHROMAPRINT = True               # ffmpeg sait-il calculer les empreintes sonore
 # CONSOLE (couleurs + tableau qui gère les caractères japonais/chinois)
 # ════════════════════════════════════════════════════════════════════
 
-# Palette : texte par défaut, « dim » pour le secondaire, vert = garder / succès, rouge = ranger,
-# jaune = alerte. Le bleu souligné (« lien ») est réservé aux chemins cliquables.
-COULEURS = {"titre": "\033[1m", "ok": "\033[32m", "warn": "\033[33m", "err": "\033[31m",
-            "dim": "\033[2m", "gras": "\033[1m", "info": "", "lien": "\033[1;4;94m",
-            "ranger": "\033[31m", "ranger_doux": "\033[2;31m"}
+# Palette : vert = unique / OK / original conservé, jaune = alerte / simulation / peut-être coupée,
+# orange = doublon / candidat à ranger, rouge = erreur / copie exacte à traiter,
+# bleu = titres, informations, statistiques, en-têtes. « lien » : chemins cliquables.
+COULEURS = {"titre": "\033[1;34m", "ok": "\033[32m", "warn": "\033[33m", "err": "\033[31m",
+            "dim": "\033[2m", "gras": "\033[1m", "info": "\033[34m", "lien": "\033[1;4;94m",
+            "ranger": "\033[38;5;208m", "ranger_doux": "\033[2;38;5;208m",
+            "exact": "\033[31m", "stats": "\033[34m"}
 LARGEUR_MAX = 96                 # largeur d'affichage bornée, même sur un très grand terminal
 MAX_EXTRAITS_AFFICHE = 10        # extraits montrés à l'écran (le reste : --tout ou le récapitulatif)
 AFFICHER_TOUT = False            # --tout : tous les extraits
 _couleurs_actives = True
+_niveau_couleur = 0              # 0 = aucune, 1 = 16 couleurs, 2 = 256, 3 = truecolor
+_ANSI = re.compile(r"\x1b\]8;;.*?\x1b\\|\x1b\[[0-9;]*m")
+
+
+def _activer_ansi_windows():
+    """Active les séquences ANSI dans la console Windows (cmd, PowerShell)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            return
+    except Exception:
+        pass
+    os.system("")
+
+
+def _detecter_niveau_couleur() -> int:
+    """3 truecolor, 2 palette 256, 1 seize couleurs ANSI."""
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        return 3
+    term = os.environ.get("TERM", "")
+    if "256color" in term or os.name == "nt" or sys.stdout.isatty():
+        return 2
+    if term and term != "dumb":
+        return 1
+    return 1
+
+
+def _appliquer_palette():
+    """Orange en truecolor ou 256 couleurs ; repli jaune si le terminal est trop limité."""
+    if _niveau_couleur >= 3:
+        orange, orange_doux = "\033[38;2;255;140;0m", "\033[2;38;2;255;140;0m"
+    elif _niveau_couleur >= 2:
+        orange, orange_doux = "\033[38;5;208m", "\033[2;38;5;208m"
+    else:
+        orange, orange_doux = "\033[33m", "\033[2;33m"
+    COULEURS["ranger"] = orange
+    COULEURS["ranger_doux"] = orange_doux
 
 
 def init_console(couleurs: bool):
-    global _couleurs_actives
-    _couleurs_actives = couleurs and sys.stdout.isatty()
-    if os.name == "nt":
-        os.system("")  # active les codes ANSI dans la console Windows
+    global _couleurs_actives, _niveau_couleur
+    # NO_COLOR (même vide) et --no-color coupent toute couleur, y compris hors terminal.
+    if (not couleurs) or ("NO_COLOR" in os.environ):
+        _couleurs_actives = False
+        _niveau_couleur = 0
+    else:
+        _couleurs_actives = sys.stdout.isatty()
+        _niveau_couleur = _detecter_niveau_couleur() if _couleurs_actives else 0
+        _appliquer_palette()
+    _activer_ansi_windows()
     for flux in (sys.stdout, sys.stderr):
         try:
             flux.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+
+def sans_ansi(texte: str) -> str:
+    return _ANSI.sub("", texte)
+
+
+def largeur_visible(texte: str) -> int:
+    return largeur(sans_ansi(texte))
 
 
 def sty(texte: str, style: str = "") -> str:
@@ -276,16 +338,58 @@ def replier(texte: str, w: int) -> List[str]:
     return lignes
 
 
+def _largeurs_colonnes(entetes, lignes, aligns, budget: int) -> List[int]:
+    """Largeurs de colonnes qui tiennent dans budget (somme des contenus, hors bordures)."""
+    n = len(entetes)
+    if n == 0:
+        return []
+    brutes = [max(largeur_visible(str(l[i])) for l in [entetes] + list(lignes)) for i in range(n)]
+    if sum(brutes) <= budget:
+        return [max(1, w) for w in brutes]
+    mini = [min(brutes[i], 3 if aligns[i] == ">" else 4) for i in range(n)]
+    if sum(mini) >= budget:
+        # terminal vraiment trop étroit : on répartit le peu de place, au moins 1 par colonne
+        w = [1] * n
+        reste = max(0, budget - n)
+        i = 0
+        while reste:
+            w[i % n] += 1
+            reste -= 1
+            i += 1
+        return w
+    w = brutes[:]
+    while sum(w) > budget:
+        i = max(range(n), key=lambda k: (w[k] - mini[k], w[k]))
+        if w[i] <= mini[i]:
+            break
+        w[i] -= 1
+    return w
+
+
+def _budget_tableau(n_colonnes: int, cadre: bool) -> int:
+    """Place restante pour le contenu des colonnes, dans la largeur d'affichage."""
+    utile = largeur_affichage()
+    # indent 2 ; cadre : n+1 barres + 2 espaces par colonne ; léger : 2 espaces entre colonnes
+    overhead = 2 + ((n_colonnes + 1) + 2 * n_colonnes if cadre else 2 * max(n_colonnes - 1, 0))
+    return max(n_colonnes, utile - overhead)
+
+
 def tableau(entetes, lignes, aligns, styles):
-    """Tableau encadré ; styles : un style par ligne."""
-    w = [max(largeur(str(l[i])) for l in [entetes] + lignes) for i in range(len(entetes))]
+    """Tableau encadré ; styles : un style par ligne. Colonnes tronquées, largeur bornée."""
+    n = len(entetes)
+    w = _largeurs_colonnes(entetes, lignes, aligns, _budget_tableau(n, True))
 
     def sep(g, m, d):
         return "  " + sty(g + m.join("─" * (x + 2) for x in w) + d, "dim")
 
     def ligne(cells, style):
         b = sty("│", "dim")
-        return "  " + b + b.join(f" {sty(ajuster(str(c), w[i], aligns[i]), style)} " for i, c in enumerate(cells)) + b
+        cellules = []
+        for i, c in enumerate(cells):
+            texte = ajuster(couper_milieu(str(c), w[i]) if largeur_visible(str(c)) > w[i] else str(c),
+                            w[i], aligns[i])
+            cellules.append(f" {sty(texte, style)} ")
+        return "  " + b + b.join(cellules) + b
 
     print(sep("┌", "┬", "┐"))
     print(ligne(entetes, "titre"))
@@ -293,6 +397,30 @@ def tableau(entetes, lignes, aligns, styles):
     for l, style in zip(lignes, styles):
         print(ligne(l, style))
     print(sep("└", "┴", "┘"))
+
+
+def legende_couleurs():
+    """Légende compacte de la palette, repliée si le terminal est étroit."""
+    morceaux = [
+        sty("vert", "ok") + " unique / OK / original conservé",
+        sty("jaune", "warn") + " alerte / simulation / peut-être coupée",
+        sty("orange", "ranger") + " doublon / candidat à ranger",
+        sty("rouge", "err") + " erreur / copie exacte à traiter",
+        sty("bleu", "titre") + " titres / infos / statistiques",
+    ]
+    utile = largeur_affichage() - 2
+    print()
+    print("  " + sty("Légende", "titre"))
+    ligne = ""
+    for m in morceaux:
+        essai = f"{ligne}  ·  {m}" if ligne else m
+        if ligne and largeur_visible(essai) > utile:
+            print("  " + ligne)
+            ligne = m
+        else:
+            ligne = essai
+    if ligne:
+        print("  " + ligne)
 
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -856,17 +984,40 @@ def entretenir_cache(vider: bool, nettoyer: bool) -> bool:
         return False
 
 
-def lister(dossier: Path, erreurs: Optional[List[Tuple[Path, str]]] = None) -> List[Path]:
+def _est_sous(chemin: Path, dossier: Path) -> bool:
+    try:
+        chemin.resolve().relative_to(dossier.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def lister(dossier: Path, erreurs: Optional[List[Tuple[Path, str]]] = None,
+           exclure: Optional[List[Path]] = None) -> List[Path]:
     """Vidéos du dossier et de ses sous-dossiers. Les sous-dossiers illisibles (droits…) sont signalés
-    dans erreurs au lieu d'être ignorés en silence comme dans l'original."""
+    dans erreurs au lieu d'être ignorés en silence comme dans l'original.
+    exclure : dossiers à ne pas parcourir (l'autre racine, si les deux arbres se chevauchent)."""
     res, tty, k = [], sys.stdout.isatty(), 0
+    exclus = []
+    for p in exclure or []:
+        try:
+            exclus.append(p.resolve())
+        except OSError:
+            exclus.append(p)
 
     def signaler(e: OSError):
         if erreurs is not None:
             erreurs.append((Path(e.filename or dossier), f"dossier illisible ({e.strerror or e})"))
 
+    def saute(p: Path) -> bool:
+        try:
+            r = p.resolve()
+        except OSError:
+            r = p
+        return any(r == e or _est_sous(r, e) for e in exclus)
+
     for k, (racine, dirs, fichiers) in enumerate(os.walk(dossier, onerror=signaler), 1):
-        dirs[:] = [d for d in dirs if d != DOSSIER_DOUBLONS]
+        dirs[:] = [d for d in dirs if d != DOSSIER_DOUBLONS and not saute(Path(racine) / d)]
         res += [Path(racine) / f for f in fichiers if os.path.splitext(f)[1].lower() in EXT_VIDEOS]
         if tty:
             rot = SPINNER[int(time.monotonic() * 12) % len(SPINNER)]
@@ -899,12 +1050,12 @@ def afficher_temps(lues: List[Video], duree: float):
                       f"{propre(v.chemin.name)}", "dim"))
 
 
-def analyser(dossier: Path) -> Tuple[List[Video], List[Tuple[Path, str]], int]:
+def analyser(dossier: Path, exclure: Optional[List[Path]] = None) -> Tuple[List[Video], List[Tuple[Path, str]], int]:
     """Retourne (vidéos, illisibles [(chemin, raison)], nb d'empreintes reprises du cache)."""
     videos: List[Video] = []
     illisibles: List[Tuple[Path, str]] = []
     a_lire: List[Video] = []
-    fichiers = lister(dossier, illisibles)
+    fichiers = lister(dossier, illisibles, exclure)
     cache = Cache()
     try:
         for p in fichiers:
@@ -1708,6 +1859,7 @@ def proposer_deplacement(doublons: List[Doublon], dossier: Path):
     if not choisis:
         print(sty("\n  ✓ Rien à ranger.", "ok"))
         return
+    print(sty("\n  Simulation : rien n'est déplacé tant que tu n'as pas confirmé.", "warn"))
     # les extraits les plus courts d'abord, et toute vidéo avant celles qui servent de référence
     references = {d.ref.chemin for d in choisis} | {g.chemin for d in choisis for g in d.gardiens}
     choisis.sort(key=lambda d: (d.video.chemin in references, d.video.duree))
@@ -1753,7 +1905,7 @@ def bandeau():
     print(sty("╔════════════════════════════════════════════════════════╗", "titre"))
     print(sty("║  DOUBLONS VIDÉO  —  garder la version la plus légère   ║", "titre"))
     print(sty("╚════════════════════════════════════════════════════════╝", "titre"))
-    print(sty("   Colle le chemin d'un dossier → vérifie les doublons → confirme\n", "dim"))
+    print(sty("   Colle le chemin d'un dossier → vérifie les doublons → confirme\n", "info"))
 
 
 def formater_duree(secondes: float) -> str:
@@ -1899,14 +2051,17 @@ def afficher_groupe(numero: int, copies: List[Doublon], dossier: Path, extraits_
             lignes.append(dict(action="× ranger", style="ranger", video=d.video, remarque="extrait d'une autre vidéo",
                                style_remarque="dim"))
         elif d.prudence == "peut-être coupée":
-            lignes.append(dict(action="× ranger", style="ranger", video=d.video,
+            lignes.append(dict(action="× ranger", style="warn", video=d.video,
                                remarque="peut-être coupée", style_remarque="warn"))
+        elif d.diff == "copie exacte":
+            lignes.append(dict(action="× ranger", style="exact", video=d.video,
+                               remarque="copie exacte", style_remarque="exact"))
         else:
             lignes.append(dict(action="× ranger", style="ranger", video=d.video,
                                remarque="" if d.diff == "même durée" else d.diff, style_remarque="dim"))
     for l in lignes:
         # alertes (« peut-être coupée », « laisser ») toujours visibles ; autres remarques en palier large
-        l["montrer_remarque"] = l["style_remarque"] == "warn" or palier == "large"
+        l["montrer_remarque"] = l["style_remarque"] in ("warn", "exact") or palier == "large"
     if _rendre_lignes(lignes, avec_action=True):
         print(sty("    (noms des fichiers : voir la liste complète)", "dim"))
 
@@ -1927,14 +2082,21 @@ def simplifier(relations: List[Relation], groupes: List[List[int]]) -> List[Rela
 
 def tableau_leger(entetes, lignes, aligns, styles):
     """Tableau léger : traits horizontaux seulement, sans cadre ni barres verticales."""
-    w = [max(largeur(str(l[i])) for l in [entetes] + lignes) for i in range(len(entetes))]
-    trait = "  " + sty("─" * (sum(w) + 2 * (len(w) - 1)), "dim")
+    n = len(entetes)
+    w = _largeurs_colonnes(entetes, lignes, aligns, _budget_tableau(n, False))
+    trait = "  " + sty("─" * min(sum(w) + 2 * max(n - 1, 0), max(largeur_affichage() - 2, 1)), "dim")
 
     def ligne(cells, style):
-        return "  " + "  ".join(sty(ajuster(str(c), w[i], aligns[i]), style) for i, c in enumerate(cells))
+        cellules = []
+        for i, c in enumerate(cells):
+            brut = str(c)
+            if largeur_visible(brut) > w[i]:
+                brut = couper_milieu(brut, w[i])
+            cellules.append(sty(ajuster(brut, w[i], aligns[i]), style))
+        return "  " + "  ".join(cellules)
 
     print(trait)
-    print(ligne(entetes, "dim"))
+    print(ligne(entetes, "titre"))
     print(trait)
     for l, style in zip(lignes, styles):
         print(ligne(l, style))
@@ -1971,6 +2133,8 @@ def afficher_resultats(videos: List[Video], relations: List[Relation], dossier: 
         afficher_groupe(k, copies, dossier, ranges_extraits)
     if not doublons and not paires:
         print(sty("\n  ✓ Aucun doublon trouvé.", "ok"))
+        print(sty(f"  {pl(len(videos), 'vidéo')} unique.", "ok"))
+        legende_couleurs()
         return [], []
     montres = [d for d in doublons if d.extrait and all(d is not c for copies in fiches for c in copies)
                and all(d.video.chemin != copies[0].ref.chemin for copies in fiches)]
@@ -1983,13 +2147,13 @@ def afficher_resultats(videos: List[Video], relations: List[Relation], dossier: 
     nb_extraits = sum(categorie(d) == "extrait" for d in a_ranger)
     laisses = [d for d in ordinaires if not est_a_ranger(d)]
     extraits_gardes = [d for d in doublons if d.extrait and d.protege]
-    lignes = [("× À ranger au total", len(a_ranger), formater_taille(gain(a_ranger)), "gras"),
-              ("    dont doublons", nb_doublons, formater_taille(gain([d for d in a_ranger if categorie(d) == "doublon"])), ""),
-              ("    dont peut-être coupées", nb_coupees, formater_taille(gain([d for d in a_ranger if categorie(d) == "coupée"])), ""),
-              ("    dont extraits", nb_extraits, formater_taille(gain([d for d in a_ranger if categorie(d) == "extrait"])), ""),
+    lignes = [("× À ranger au total", len(a_ranger), formater_taille(gain(a_ranger)), "ranger"),
+              ("    dont doublons", nb_doublons, formater_taille(gain([d for d in a_ranger if categorie(d) == "doublon"])), "ranger"),
+              ("    dont peut-être coupées", nb_coupees, formater_taille(gain([d for d in a_ranger if categorie(d) == "coupée"])), "warn"),
+              ("    dont extraits", nb_extraits, formater_taille(gain([d for d in a_ranger if categorie(d) == "extrait"])), "ranger"),
               ("• Laissées : plus longues, autre son, lien…", len(laisses), "", "warn"),
               ("• Laissés : extraits gardés en place", len(extraits_gardes), "", "warn"),
-              ("• Laissées : ressemblance à vérifier", len(douteux), "", "dim")]
+              ("• Laissées : ressemblance à vérifier", len(douteux), "", "warn")]
     lignes = [l for l in lignes if l[1] or l[0].startswith("×")]
     if largeur_affichage() < 64:  # libellés courts pour ne pas déborder d'un terminal étroit
         courts = {"× À ranger au total": "× À ranger",
@@ -1998,11 +2162,13 @@ def afficher_resultats(videos: List[Video], relations: List[Relation], dossier: 
                   "• Laissées : ressemblance à vérifier": "• À vérifier"}
         lignes = [(courts.get(l[0], l[0].strip()), *l[1:]) for l in lignes]
     lignes = [(l[0], nombre(l[1]), l[2] or "—", l[3]) for l in lignes]
-    styles_bilan = {"warn": "dim"}
     print("\n  " + sty("BILAN", "titre") + sty(f" · {pl(len(videos), 'vidéo')} · "
-                                            f"{pl(len(fiches), 'groupe')} de doublons", "dim") + "\n")
+                                            f"{pl(len(fiches), 'groupe')} de doublons", "stats") + "\n")
     tableau_leger(["", "Vidéos", "Place"], [list(l[:3]) for l in lignes], ["<", ">", ">"],
-                  [styles_bilan.get(l[3], l[3]) for l in lignes])
+                  [l[3] or "stats" for l in lignes])
+    uniques = len(videos) - len({d.video.chemin for d in doublons if est_a_ranger(d)})
+    print(sty(f"  {pl(max(uniques, 0), 'vidéo')} unique ou conservée en place.", "ok"))
+    legende_couleurs()
     return doublons, paires
 
 
@@ -2038,6 +2204,375 @@ def afficher_extraits(extraits: List[Doublon], dossier: Path):
                  "voir la liste complète (--tout pour tout afficher)")
         for k, l in enumerate(replier(texte, utile - 4)):
             print("    " + sty(l, "dim"))
+
+
+# ════════════════════════════════════════════════════════════════════
+# COMPARAISON DE DEUX RÉPERTOIRES
+# A = référence (jamais touché). B = dossier comparé.
+# Unicité : contenu (empreinte sonore + images clés), jamais le nom.
+# Copie exacte : même taille et mêmes octets. Cache : chemin, ou taille + date si renommé.
+# ════════════════════════════════════════════════════════════════════
+
+def camp_video(v: Video, dossier_a: Path, dossier_b: Path) -> str:
+    """« A » ou « B » selon le dossier d'origine. Si l'un est dans l'autre, le plus profond gagne."""
+    a, b = dossier_a.resolve(), dossier_b.resolve()
+    if _est_sous(b, a) and b != a:
+        return "B" if _est_sous(v.chemin, b) else "A"
+    if _est_sous(a, b) and a != b:
+        return "A" if _est_sous(v.chemin, a) else "B"
+    return "A" if _est_sous(v.chemin, a) else "B"
+
+
+def _exclure_si_imbrique(dossier: Path, autre: Path) -> Optional[List[Path]]:
+    if _est_sous(autre, dossier) and autre.resolve() != dossier.resolve():
+        return [autre]
+    return None
+
+
+def _ref_a_dans_famille(videos: List[Video], membres: List[int], camps: List[str]) -> Optional[Video]:
+    """Parmi les vidéos de A dans un groupe, celle qu'on garderait (même règle que ★)."""
+    indices = [n for n in membres if camps[n] == "A"]
+    if not indices:
+        return None
+    complete = (1 - PART_COUPE_MAX) * max(videos[n].duree for n in indices)
+    sonore = any(videos[n].a_du_son for n in indices)
+
+    def cle(n: int):
+        v = videos[n]
+        return v.duree < complete, sonore and not v.a_du_son, v.taille, str(v.chemin)
+
+    return videos[sorted(indices, key=cle)[0]]
+
+
+def classer_comparaison(videos: List[Video], relations: List[Relation],
+                        dossier_a: Path, dossier_b: Path) -> dict:
+    """Classe les vidéos de A et B après comparer() : déjà dans A, uniques, à vérifier."""
+    camps = [camp_video(v, dossier_a, dossier_b) for v in videos]
+    familles = Familles(len(videos))
+    for r in relations:
+        if r.genre == "doublon":
+            familles.unir(r.a, r.b)
+    groupes: Dict[int, List[int]] = defaultdict(list)
+    for n in range(len(videos)):
+        groupes[familles.racine(n)].append(n)
+
+    extraits_b: Dict[Path, Video] = {}
+    verifs_b: Dict[Path, Tuple[Video, str]] = {}
+    for r in relations:
+        va, vb = videos[r.a], videos[r.b]
+        ca, cb = camps[r.a], camps[r.b]
+        if ca == cb:
+            continue
+        if r.genre == "extrait":
+            court, long = (va, vb) if va.duree <= vb.duree else (vb, va)
+            if camp_video(court, dossier_a, dossier_b) == "B" and camp_video(long, dossier_a, dossier_b) == "A":
+                extraits_b.setdefault(court.chemin, long)
+        elif r.genre == "verifier":
+            b_vid, a_vid = (va, vb) if ca == "B" else (vb, va)
+            verifs_b.setdefault(b_vid.chemin, (a_vid, r.note))
+
+    deja, seulement_a, seulement_b, a_verifier = [], [], [], []
+    vus_b = set()
+    for n, v in enumerate(videos):
+        if camps[n] != "B":
+            continue
+        membres = groupes[familles.racine(n)]
+        ref = _ref_a_dans_famille(videos, membres, camps)
+        if ref is not None:
+            d = comparer_a_ref(ref, v)
+            cat = "copie exacte" if d.diff == "copie exacte" else (
+                "peut-être coupée" if d.prudence == "peut-être coupée" else (
+                    "extrait" if d.extrait else "doublon"))
+            if d.prudence and d.prudence != "peut-être coupée":
+                cat = d.prudence
+            deja.append(d)
+            vus_b.add(v.chemin)
+            d._categorie_cmp = cat  # type: ignore[attr-defined]
+            continue
+        if v.chemin in extraits_b:
+            ref = extraits_b[v.chemin]
+            d = Doublon(v, ref, "", "extrait", extrait=True, gardiens=[ref])
+            d._categorie_cmp = "extrait"  # type: ignore[attr-defined]
+            deja.append(d)
+            vus_b.add(v.chemin)
+            continue
+        if v.chemin in verifs_b:
+            ref, note = verifs_b[v.chemin]
+            d = Doublon(v, ref, "à vérifier", note or "à vérifier")
+            d._categorie_cmp = "à vérifier"  # type: ignore[attr-defined]
+            a_verifier.append(d)
+            vus_b.add(v.chemin)
+            continue
+        seulement_b.append(v)
+
+    lies_a = set()
+    for r in relations:
+        if camps[r.a] != camps[r.b]:
+            if camps[r.a] == "A":
+                lies_a.add(videos[r.a].chemin)
+            if camps[r.b] == "A":
+                lies_a.add(videos[r.b].chemin)
+    seulement_a = []
+    for n, v in enumerate(videos):
+        if camps[n] != "A":
+            continue
+        membres = groupes[familles.racine(n)]
+        if any(camps[m] == "B" for m in membres):
+            continue
+        if v.chemin in lies_a:
+            continue
+        seulement_a.append(v)
+
+    videos_a = [v for v, c in zip(videos, camps) if c == "A"]
+    videos_b = [v for v, c in zip(videos, camps) if c == "B"]
+
+    def remap(sous: List[Video], camp: str) -> List[Relation]:
+        index = {v.chemin: i for i, v in enumerate(sous)}
+        out = []
+        for r in relations:
+            if camps[r.a] != camp or camps[r.b] != camp:
+                continue
+            ia, ib = index[videos[r.a].chemin], index[videos[r.b].chemin]
+            a, b = ordre(sous, ia, ib)
+            out.append(Relation(a, b, r.genre, r.note))
+        return out
+
+    internes_a, internes_b = remap(videos_a, "A"), remap(videos_b, "B")
+    return dict(deja=deja, seulement_a=seulement_a, seulement_b=seulement_b, a_verifier=a_verifier,
+                internes_a=internes_a, internes_b=internes_b, videos_a=videos_a, videos_b=videos_b,
+                camps=camps, videos=videos)
+
+
+def afficher_comparaison(bilan: dict, dossier_a: Path, dossier_b: Path, internes: bool):
+    """Tableaux de la comparaison A/B : déjà présentes, uniques, internes si demandé."""
+    utile = largeur_affichage()
+    print()
+    print("  " + sty("COMPARAISON DE DEUX DOSSIERS", "titre"))
+    print(sty(f"  A (référence, jamais modifié) : {propre(str(dossier_a))}", "info"))
+    print(sty(f"  B (comparé)                   : {propre(str(dossier_b))}", "info"))
+    print(sty("  Simulation par défaut : aucun fichier n'est déplacé sans confirmation.", "warn"))
+
+    deja = bilan["deja"]
+    print()
+    print("  " + sty("Déjà présentes dans A", "titre") +
+          sty(f" · {pl(len(deja), 'vidéo')} de B", "stats"))
+    if deja:
+        lignes, styles = [], []
+        for d in deja:
+            cat = getattr(d, "_categorie_cmp", categorie(d))
+            sort = "× ranger" if est_a_ranger(d) else "• laisser"
+            nom_b = couper_milieu(d.video.chemin.name, 28)
+            nom_a = couper_milieu(d.ref.chemin.name, 28)
+            lignes.append([sort, cat, nom_b, nom_a, formater_taille(d.video.taille)])
+            styles.append("exact" if cat == "copie exacte" and est_a_ranger(d) else
+                          ("warn" if not est_a_ranger(d) or cat == "peut-être coupée" else "ranger"))
+        tableau(["Sort", "Catégorie", "Vidéo B", "Référence A", "Taille"],
+                lignes, ["<", "<", "<", "<", ">"], styles)
+    else:
+        print(sty("  Aucune vidéo de B n'est déjà dans A.", "ok"))
+
+    print()
+    print("  " + sty("Uniquement dans A", "titre") +
+          sty(f" · {pl(len(bilan['seulement_a']), 'vidéo')}", "stats"))
+    if bilan["seulement_a"]:
+        lignes = [[couper_milieu(v.chemin.name, max(12, utile - 28)),
+                   formater_duree(v.duree), formater_taille(v.taille)] for v in bilan["seulement_a"]]
+        tableau(["Vidéo", "Durée", "Taille"], lignes, ["<", ">", ">"], ["ok"] * len(lignes))
+    else:
+        print(sty("  Aucune vidéo propre à A.", "dim"))
+
+    print()
+    print("  " + sty("Uniquement dans B", "titre") +
+          sty(f" · {pl(len(bilan['seulement_b']), 'vidéo')}", "stats"))
+    if bilan["seulement_b"]:
+        lignes = [[couper_milieu(v.chemin.name, max(12, utile - 28)),
+                   formater_duree(v.duree), formater_taille(v.taille)] for v in bilan["seulement_b"]]
+        tableau(["Vidéo", "Durée", "Taille"], lignes, ["<", ">", ">"], ["ok"] * len(lignes))
+    else:
+        print(sty("  Aucune vidéo propre à B.", "dim"))
+
+    if bilan["a_verifier"]:
+        print()
+        print("  " + sty("À vérifier", "titre") +
+              sty(f" · {pl(len(bilan['a_verifier']), 'paire')}", "warn"))
+        lignes = [[couper_milieu(d.video.chemin.name, 24), couper_milieu(d.ref.chemin.name, 24),
+                   d.diff] for d in bilan["a_verifier"]]
+        tableau(["Vidéo B", "Vidéo A", "Note"], lignes, ["<", "<", "<"],
+                ["warn"] * len(lignes))
+
+    if internes:
+        print()
+        print("  " + sty("Doublons internes", "titre"))
+        print(sty("  A n'est jamais modifié : ses doublons internes sont seulement listés.", "warn"))
+        for titre, vids, rels, racine in (
+                ("Internes à A", bilan["videos_a"], bilan["internes_a"], dossier_a),
+                ("Internes à B", bilan["videos_b"], bilan["internes_b"], dossier_b)):
+            print()
+            print("  " + sty(titre, "info"))
+            if not vids:
+                print(sty("  Aucune vidéo.", "dim"))
+                continue
+            if not rels:
+                print(sty("  Aucun doublon interne.", "ok"))
+                continue
+            afficher_resultats(vids, rels, racine)
+
+    a_ranger = [d for d in deja if est_a_ranger(d)]
+    print()
+    print("  " + sty("BILAN", "titre"))
+    tableau_leger(
+        ["", "Vidéos", "Place"],
+        [["Déjà dans A (B)", nombre(len(deja)), formater_taille(sum(d.video.taille for d in deja))],
+         ["  dont à ranger depuis B", nombre(len(a_ranger)), formater_taille(gain(a_ranger))],
+         ["Uniquement dans A", nombre(len(bilan["seulement_a"])),
+          formater_taille(sum(v.taille for v in bilan["seulement_a"]))],
+         ["Uniquement dans B", nombre(len(bilan["seulement_b"])),
+          formater_taille(sum(v.taille for v in bilan["seulement_b"]))],
+         ["À vérifier", nombre(len(bilan["a_verifier"])), "—"]],
+        ["<", ">", ">"],
+        ["ranger", "ranger", "ok", "ok", "warn"])
+    n_uniques = len(bilan["seulement_a"]) + len(bilan["seulement_b"])
+    print(sty(f"  {pl(n_uniques, 'vidéo')} {accord(n_uniques, 'unique')} "
+              f"(A ou B seulement).", "ok"))
+    print(sty("  L'original de A n'est jamais déplacé. En cas de rangement, seuls les doublons "
+              "de B vont dans _doublons.", "info"))
+    legende_couleurs()
+    return a_ranger
+
+
+def ecrire_recap_comparaison(bilan: dict, dossier_a: Path, dossier_b: Path, fichier: Path,
+                             internes: bool) -> bool:
+    """Récapitulatif texte de la comparaison A/B, même dossier que les autres listes."""
+    lignes = [f"COMPARAISON DE DOSSIERS — A = {dossier_a}  ·  B = {dossier_b}",
+              f"État au {time.strftime('%Y-%m-%d %H:%M')}",
+              "A est la référence : aucun fichier de A n'est déplacé.",
+              "Unicité : contenu (son + image), pas le nom du fichier.",
+              ""]
+
+    def bloc(titre, items):
+        lignes.extend(["─" * 100, titre, ""])
+        if not items:
+            lignes.append("(aucun)")
+            lignes.append("")
+            return
+        for item in items:
+            lignes.append(item)
+        lignes.append("")
+
+    deja_txt = []
+    for d in bilan["deja"]:
+        cat = getattr(d, "_categorie_cmp", categorie(d))
+        sort = "à ranger depuis B" if est_a_ranger(d) else f"laissé en place ({d.prudence or 'conservé'})"
+        if d.range_ici:
+            sort = f"rangé ici : {d.range_ici}"
+        deja_txt.append(f"{cat:18}  B {d.video.chemin}")
+        deja_txt.append(f"{'':18}  A {d.ref.chemin}")
+        deja_txt.append(f"{'':18}  {sort}")
+        deja_txt.append("")
+    bloc("DÉJÀ PRÉSENTES DANS A (vidéos de B)", deja_txt)
+    bloc("UNIQUEMENT DANS A", [str(v.chemin) for v in bilan["seulement_a"]])
+    bloc("UNIQUEMENT DANS B", [str(v.chemin) for v in bilan["seulement_b"]])
+    bloc("À VÉRIFIER", [f"B {d.video.chemin}  ~  A {d.ref.chemin}  ({d.diff})"
+                        for d in bilan["a_verifier"]])
+    if internes:
+        vids = bilan.get("videos") or []
+        def _rel(r):
+            if r.a < len(vids) and r.b < len(vids):
+                return f"{r.genre:10}  {vids[r.a].chemin}  /  {vids[r.b].chemin}"
+            return f"{r.genre:10}  ({r.a}, {r.b})"
+        bloc("DOUBLONS INTERNES À A (aucun déplacement)", [_rel(r) for r in bilan["internes_a"]])
+        bloc("DOUBLONS INTERNES À B", [_rel(r) for r in bilan["internes_b"]])
+    try:
+        fichier.parent.mkdir(parents=True, exist_ok=True)
+        fichier.write_text("\n".join(lignes), encoding="utf-8-sig")
+        return True
+    except OSError as e:
+        print(sty(f"  ! Récapitulatif non écrit : {e.strerror or e}", "warn"))
+        return False
+
+
+def proposer_deplacement_b(doublons: List[Doublon], dossier_b: Path):
+    """Comme proposer_deplacement, mais uniquement des fichiers de B vers B/_doublons."""
+    choisis = [d for d in doublons if est_a_ranger(d) and _est_sous(d.video.chemin, dossier_b)]
+    if not choisis:
+        print(sty("\n  ✓ Rien à ranger dans B.", "ok"))
+        return
+    print(sty("\n  Simulation : rien n'est déplacé tant que tu n'as pas confirmé.", "warn"))
+    print(sty("  Les originaux de A restent en place. Destination : B/_doublons, sans écrasement.", "info"))
+    destination = dossier_b / DOSSIER_DOUBLONS
+    poids = formater_taille(sum(d.video.taille for d in choisis))
+    if not confirmer_oui(f"Déplacer {sty(pl(len(choisis), 'vidéo'), 'gras')} de B ({poids}) dans "
+                         f"{destination.name} ? {sty('[o/N]', 'gras')} : "):
+        print(sty("  Aucune vidéo n'a été déplacée.", "dim"))
+        print(sty("  Simulation terminée : les fichiers sont inchangés.", "warn"))
+        return
+    print()
+    try:
+        n, octets, erreurs, interrompu = deplacer(choisis, dossier_b, destination)
+    except OSError as e:
+        print(sty(f"  × Dossier de destination inutilisable : {e.strerror or e}", "err"))
+        return
+    if interrompu:
+        print(sty(f"\n  ! Interrompu : {pl(n, 'vidéo')} {accord(n, 'déplacée')}.", "warn"))
+    elif n:
+        print(sty(f"\n  ✓ {pl(n, 'vidéo')} de B {accord(n, 'rangée')} ({formater_taille(octets)})", "ok"))
+        print("    " + lien(sty(str(destination), "lien"), destination))
+    else:
+        print(sty("\n  ! Aucune vidéo n'a pu être rangée.", "warn"))
+    for message in erreurs:
+        print(sty(f"    ! {propre(message)}", "err"))
+
+
+def traiter_comparaison(dossier_a: Path, dossier_b: Path, internes: bool = False):
+    """Compare A (référence) et B. Réutilise empreintes, cache SQLite et catégories existantes."""
+    dossier_a, dossier_b = dossier_a.resolve(), dossier_b.resolve()
+    if dossier_a == dossier_b:
+        print(sty("  × Les deux chemins désignent le même dossier.", "err"))
+        return
+    print()
+    print(sty("  Mode comparaison : A est la référence, B est le dossier à contrôler.", "info"))
+    debut = time.monotonic()
+    videos_a, ill_a, cache_a = analyser(dossier_a, _exclure_si_imbrique(dossier_a, dossier_b))
+    videos_b, ill_b, cache_b = analyser(dossier_b, _exclure_si_imbrique(dossier_b, dossier_a))
+    if not videos_a and not videos_b:
+        print(sty("\n  × Aucune vidéo dans ces dossiers.", "warn"))
+        return
+    videos = videos_a + videos_b
+    relations = comparer(videos) if len(videos) >= 2 else []
+    memo = cache_a + cache_b
+    print(sty(f"\n  ✓ {pl(len(videos_a), 'vidéo')} dans A, {pl(len(videos_b), 'vidéo')} dans B, "
+              f"comparées en {formater_secondes(time.monotonic() - debut)}"
+              f"{f', dont {memo} déjà en mémoire' if memo else ''}", "ok"))
+    for dossier, illisibles in ((dossier_a, ill_a), (dossier_b, ill_b)):
+        if illisibles:
+            print(sty(f"  ! {pl(len(illisibles), 'fichier')} {accord(len(illisibles), 'illisible')} "
+                      f"dans {propre(dossier.name)} :", "warn"))
+            for p, raison in illisibles[:NB_ILLISIBLES]:
+                try:
+                    rel = p.relative_to(dossier)
+                except ValueError:
+                    rel = p
+                print(sty(f"     {propre(str(rel))} — {raison}", "dim"))
+    bilan = classer_comparaison(videos, relations, dossier_a, dossier_b)
+    a_ranger = afficher_comparaison(bilan, dossier_a, dossier_b, internes)
+    if internes:
+        # doublons internes de B : on peut ranger les copies, jamais celles de A
+        if bilan["videos_b"] and bilan["internes_b"]:
+            groupes_b = grouper(bilan["videos_b"], bilan["internes_b"])
+            fiches_b = [[comparer_a_ref(bilan["videos_b"][g[0]], bilan["videos_b"][n])
+                         for n in g[1:]] for g in groupes_b]
+            internes_b = [d for copies in fiches_b for d in copies]
+            deja_chemins = {d.video.chemin for d in a_ranger}
+            for d in internes_b:
+                if est_a_ranger(d) and d.video.chemin not in deja_chemins:
+                    a_ranger.append(d)
+    nom = re.sub(r'[<>:"/\\|?*]', "", f"{dossier_a.name} vs {dossier_b.name}") or "comparaison"
+    recap = DOSSIER_RECAP / f"{nom} {time.strftime('%Y-%m-%d %Hh%Mm%S')}.txt"
+    if ecrire_recap_comparaison(bilan, dossier_a, dossier_b, recap, internes):
+        print("\n  Liste complète : " + lien(sty(recap.name, "lien"), recap))
+    proposer_deplacement_b(a_ranger, dossier_b)
+    if any(d.range_ici for d in a_ranger):
+        ecrire_recap_comparaison(bilan, dossier_a, dossier_b, recap, internes)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -2087,7 +2622,7 @@ def confirmer_oui(question: str) -> bool:
 # MENU
 # ════════════════════════════════════════════════════════════════════
 
-CHOIX_QUITTER = ("q", "0", "5", "quit", "quitter", "exit")
+CHOIX_QUITTER = ("q", "0", "quit", "quitter", "exit")
 
 
 def etat_cache() -> str:
@@ -2119,9 +2654,13 @@ def afficher_menu():
                    f"{'passer en disque dur' if MODE_SSD else 'activer'}"],
              ["3", "Nettoyer le cache (vidéos disparues ou modifiées)"],
              ["4", "Vider le cache (tout sera relu)"],
+             ["5", "Comparer deux dossiers (A référence, B comparé)"],
              ["q", "Quitter"]],
-            ["<", "<"], ["gras", "", "", "", "dim"])
-    print(sty("  Astuce : colle ou glisse directement le chemin d'un dossier pour l'analyser.", "dim"))
+            ["<", "<"], ["ok", "info", "info", "warn", "ranger", "dim"])
+    for l in replier("Astuce : colle ou glisse directement le chemin d'un dossier pour l'analyser.",
+                     largeur_affichage() - 2):
+        print("  " + sty(l, "dim"))
+    legende_couleurs()
 
 
 def _ressemble_a_un_chemin(texte: str) -> bool:
@@ -2140,9 +2679,35 @@ def _dossier_valide(brut: str) -> Optional[Path]:
     return None
 
 
-def menu() -> Optional[Path]:
-    """Menu principal. Retourne le dossier à analyser, ou None pour quitter.
-    Un chemin collé ou glissé directement à l'invite est analysé, comme avant l'ajout du menu."""
+def _demander_deux_dossiers() -> Optional[Tuple[Path, Path, bool]]:
+    """Demande A (référence) puis B. Entrée vide : retour au menu (None)."""
+    try:
+        brut_a = nettoyer_chemin(input(sty("  Dossier A, référence (Entrée = retour au menu) : ", "gras")))
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not brut_a or brut_a.lower() in CHOIX_QUITTER:
+        return None
+    dossier_a = _dossier_valide(brut_a)
+    if not dossier_a:
+        return None
+    try:
+        brut_b = nettoyer_chemin(input(sty("  Dossier B, à comparer (Entrée = retour au menu) : ", "gras")))
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not brut_b or brut_b.lower() in CHOIX_QUITTER:
+        return None
+    dossier_b = _dossier_valide(brut_b)
+    if not dossier_b:
+        return None
+    internes = confirmer_oui(f"Chercher aussi les doublons internes à chaque dossier ? {sty('[o/N]', 'gras')} : ")
+    return dossier_a, dossier_b, internes
+
+
+def menu():
+    """Menu principal. Retourne le dossier à analyser, un triplet (A, B, internes) pour comparer,
+    ou None pour quitter. Un chemin collé ou glissé à l'invite est analysé, comme avant."""
     global MODE_SSD
     while True:
         print()
@@ -2185,12 +2750,16 @@ def menu() -> Optional[Path]:
                 entretenir_cache(vider=True, nettoyer=False)
             else:
                 print(sty("  Cache conservé.", "dim"))
+        elif choix == "5":
+            paire = _demander_deux_dossiers()
+            if paire:
+                return paire
         elif _ressemble_a_un_chemin(brut) or Path(brut).expanduser().exists():
             dossier = _dossier_valide(brut)
             if dossier:
                 return dossier
         else:
-            print(sty(f"  × Choix inconnu : « {propre(brut)} ». Tape 1, 2, 3, 4 ou q, "
+            print(sty(f"  × Choix inconnu : « {propre(brut)} ». Tape 1, 2, 3, 4, 5 ou q, "
                       "ou colle le chemin d'un dossier.", "err"))
 
 
@@ -2231,13 +2800,18 @@ AIDE = """
   Utilisation :
     python {nom} [options] [dossier ...]
 
-  Sans dossier, un menu s'affiche : analyser un dossier, mode SSD, nettoyer ou vider le
-  cache, quitter. On peut aussi y coller (ou glisser) directement le chemin d'un dossier.
+  Sans dossier, un menu s'affiche : analyser un dossier, comparer deux dossiers, mode SSD,
+  nettoyer ou vider le cache, quitter. On peut aussi y coller (ou glisser) le chemin d'un dossier.
 
   Options :
     --ssd              Les vidéos sont sur un SSD : les gros fichiers (> 400 Mo) sont analysés
                        en parallèle. Par défaut, ils sont lus un par un (adapté aux disques durs).
     --tout             Affiche tous les extraits (par défaut, les 10 plus gros seulement).
+    --comparer A B     Compare B à la référence A : vidéos de B déjà dans A, uniques à A ou à B.
+                       Simulation par défaut. En cas de rangement, seuls les doublons de B
+                       vont dans B/_doublons ; A n'est jamais modifié.
+    --internes         Avec --comparer : cherche aussi les doublons internes à A et à B.
+    --no-color         Désactive les couleurs. La variable NO_COLOR est aussi respectée.
     --nettoyer-cache   Oublie les empreintes des vidéos disparues ou modifiées, puis compacte
                        le cache. Les vidéos d'un disque débranché sont conservées.
     --vider-cache      Efface toutes les empreintes mémorisées (tout sera relu).
@@ -2246,9 +2820,16 @@ AIDE = """
   Seules, les options de cache s'exécutent puis le script se termine ; avec un dossier,
   le cache est entretenu d'abord, puis le dossier est analysé.
 
+  Unicité : le contenu (empreinte sonore Chromaprint et images clés), jamais le nom.
+  Copie exacte : même taille et mêmes octets. Relancer une analyse est idempotent grâce
+  au cache SQLite (chemin, ou taille + date si la vidéo a été renommée).
+
   Exemples :
     python {nom} "D:\\Vidéos"
     python {nom} --ssd "D:\\Vidéos" "E:\\Films"
+    python {nom} --comparer "D:\\Archive" "E:\\Nouveau"
+    python {nom} --comparer "D:\\Archive" "E:\\Nouveau" --internes
+    python {nom} --no-color "D:\\Vidéos"
     python {nom} --nettoyer-cache
     python {nom} --vider-cache --ssd "D:\\Vidéos"
 
@@ -2263,6 +2844,9 @@ class Options:
     vider_cache: bool = False
     aide: bool = False
     tout: bool = False
+    comparer: bool = False
+    internes: bool = False
+    no_color: bool = False
     dossiers: List[Path] = field(default_factory=list)
     erreur: str = ""
 
@@ -2287,12 +2871,23 @@ def lire_options(args: List[str]) -> Options:
                 o.nettoyer_cache = True
             elif cle in ("--vider-cache", "--vider"):
                 o.vider_cache = True
+            elif cle in ("--comparer", "--compare"):
+                o.comparer = True
+            elif cle in ("--internes", "--doublons-internes"):
+                o.internes = True
+            elif cle in ("--no-color", "--sans-couleur"):
+                o.no_color = True
             elif not o.erreur:
                 o.erreur = f"option inconnue : {a}"
         elif a == "/?":
             o.aide = True
         elif a.strip():
             o.dossiers.append(Path(nettoyer_chemin(a)))
+    if o.comparer and not o.erreur:
+        if len(o.dossiers) != 2:
+            o.erreur = "--comparer attend deux dossiers : A (référence) puis B"
+    elif o.internes and not o.comparer and not o.erreur:
+        o.erreur = "--internes s'utilise avec --comparer A B"
     return o
 
 
@@ -2303,14 +2898,15 @@ def afficher_aide():
 
 def main(args: Optional[List[str]] = None) -> int:
     global CHROMAPRINT, MODE_SSD, AFFICHER_TOUT
-    init_console(True)
     options = lire_options(sys.argv[1:] if args is None else args)
+    init_console(not options.no_color)
     if options.aide:
         afficher_aide()
         return 0
     if options.erreur:
         print(sty(f"  × {options.erreur}", "err"))
-        print("     Options : --ssd, --tout, --nettoyer-cache, --vider-cache, --help")
+        print("     Options : --ssd, --tout, --comparer, --internes, --no-color, "
+              "--nettoyer-cache, --vider-cache, --help")
         return 2
     MODE_SSD = options.ssd
     AFFICHER_TOUT = options.tout
@@ -2319,7 +2915,7 @@ def main(args: Optional[List[str]] = None) -> int:
         if options.vider_cache and options.nettoyer_cache:
             print(sty("  · --vider-cache efface tout : --nettoyer-cache est inutile.", "dim"))
         ok = entretenir_cache(options.vider_cache, options.nettoyer_cache)
-        if not options.dossiers:  # options de cache seules : on s'arrête là
+        if not options.dossiers and not options.comparer:  # options de cache seules : on s'arrête là
             return 0 if ok else 1
         print()
     if MODE_SSD:
@@ -2334,11 +2930,40 @@ def main(args: Optional[List[str]] = None) -> int:
         print(sty("  ! Ce ffmpeg ne calcule pas les empreintes sonores (Chromaprint) : comparaison sur l'image\n"
                   "    seulement, et rien n'est mémorisé. Version complète : winget install Gyan.FFmpeg\n", "warn"))
 
+    if options.comparer:
+        dossier_a, dossier_b = options.dossiers[0], options.dossiers[1]
+        for d, nom in ((dossier_a, "A"), (dossier_b, "B")):
+            if not d.is_dir():
+                print(sty(f"  × Dossier {nom} introuvable : {propre(str(d))}\n", "err"))
+                return 2
+        try:
+            traiter_comparaison(dossier_a, dossier_b, options.internes)
+        except KeyboardInterrupt:
+            print(sty(INTERROMPU, "warn"))
+        except Exception:
+            print(sty("\n  × Erreur inattendue pendant la comparaison :", "err"))
+            print(sty(traceback.format_exc(), "dim"))
+            return 1
+        print(sty("\n  Au revoir.\n", "dim"))
+        return 0
+
     glisses = list(options.dossiers)  # dossiers passés en argument ou glissés sur le script
     while True:
-        dossier = glisses.pop(0) if glisses else menu()
-        if dossier is None:
+        choix = glisses.pop(0) if glisses else menu()
+        if choix is None:
             break
+        if isinstance(choix, tuple):
+            dossier_a, dossier_b, internes = choix
+            try:
+                traiter_comparaison(dossier_a, dossier_b, internes)
+            except KeyboardInterrupt:
+                print(sty(INTERROMPU, "warn"))
+            except Exception:
+                print(sty("\n  × Erreur inattendue pendant la comparaison :", "err"))
+                print(sty(traceback.format_exc(), "dim"))
+            print()
+            continue
+        dossier = choix
         if not dossier.is_dir():
             print(sty(f"  × Dossier introuvable : {propre(str(dossier))}\n", "err"))
             continue
