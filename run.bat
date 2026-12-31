@@ -3,7 +3,8 @@ setlocal EnableExtensions
 chcp 65001 >nul
 
 rem  Lance DOUBLONS VIDÉO. Double-clic, dossier glissé sur ce fichier, ou :
-rem    run.bat "D:\Vidéos"     run.bat --ssd "D:\Vidéos"     run.bat --nettoyer-cache     run.bat --help
+rem    run.bat "D:\Vidéos"     run.bat --ssd "D:\Vidéos"     run.bat --comparer "D:\Archive" "E:\Nouveau"
+rem    run.bat --no-color "D:\Vidéos"     run.bat --nettoyer-cache     run.bat --help
 rem  Au premier lancement, setup.bat est exécuté automatiquement.
 
 set "ICI=%CD%"

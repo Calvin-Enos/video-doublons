@@ -28,6 +28,9 @@ ORIGINAL = ICI / "script-optim" / "original.py"
 OPTIMISE = ICI / "video_doublons_optimise.py"
 FABRIQUE = ICI / "script-optim" / "make_videos.sh"
 
+if not ORIGINAL.is_file():
+    pytest.skip("script-optim/original.py est absent du dépôt", allow_module_level=True)
+
 
 def charger(chemin: Path, nom: str):
     spec = importlib.util.spec_from_file_location(nom, chemin)
@@ -643,6 +646,7 @@ def mode_disque_dur_par_defaut(monkeypatch):
     (["/?"], False, False, False, True, [], ""),
     (["--", "-dossier-bizarre"], False, False, False, False, ["-dossier-bizarre"], ""),
     (["--bidule", "/v"], False, False, False, False, ["/v"], "option inconnue : --bidule"),
+    (["--no-color", "/v"], False, False, False, False, ["/v"], ""),
     (["", "  "], False, False, False, False, [], ""),
 ])
 def test_lire_options(args, ssd, nettoyer, vider, aide, dossiers, erreur):
@@ -705,7 +709,8 @@ def test_main_aide_et_option_inconnue(main_sans_interaction, capsys):
     traites, demandes = main_sans_interaction
     assert N.main(["--help"]) == 0
     sortie = capsys.readouterr().out
-    for mot in ("Utilisation", "--ssd", "--nettoyer-cache", "--vider-cache", "Exemples", "Cache :"):
+    for mot in ("Utilisation", "--ssd", "--nettoyer-cache", "--vider-cache", "--comparer",
+                "--no-color", "Exemples", "Cache :"):
         assert mot in sortie
     assert N.main(["--inconnue"]) == 2
     assert "option inconnue" in capsys.readouterr().out
@@ -906,11 +911,12 @@ def test_menu_affiche_etat_et_choix(clavier, capsys):
     assert N.menu() is None
     sortie = capsys.readouterr().out
     for texte in ("MENU", "Analyser un dossier", "Mode SSD : désactivé", "Nettoyer le cache",
-                  "Vider le cache", "Quitter", "Disque dur", "Cache", "vide"):
+                  "Vider le cache", "Comparer deux dossiers", "Quitter", "Disque dur", "Cache",
+                  "vide", "Légende"):
         assert texte in sortie
 
 
-@pytest.mark.parametrize("sortie", ["q", "Q", "0", "5", "quitter", EOFError(), KeyboardInterrupt()])
+@pytest.mark.parametrize("sortie", ["q", "Q", "0", "quitter", EOFError(), KeyboardInterrupt()])
 def test_menu_quitter(clavier, sortie):
     clavier += [sortie]
     assert N.menu() is None
